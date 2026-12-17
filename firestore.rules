@@ -1,0 +1,264 @@
+rules_version = '2';
+
+// Anything not matched here is denied.
+//
+// There are no Cloud Functions, so clients update the counters themselves. Each counter change has
+// to match a vote or comment changing in the same write, and the reverse: both sides of every pair
+// check each other.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+    function usernamePath(name) {
+      return /databases/$(database)/documents/usernames/$(name);
+    }
+    function hasUsername() {
+      return signedIn() && exists(userPath(request.auth.uid));
+    }
+
+    // Moderators are added by hand in the Firebase console; no client can write that list.
+    function isModerator() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/moderators/$(request.auth.uid));
+    }
+
+    // `value` of a vote before and after this write; 0 means there isn't one.
+    function valueBefore(path) {
+      return exists(path) ? get(path).data.value : 0;
+    }
+    function valueAfter(path) {
+      return existsAfter(path) ? getAfter(path).data.value : 0;
+    }
+    function one(condition) {
+      return condition ? 1 : 0;
+    }
+
+    // Likes and dislikes work the same on titles and comments. Titles made before they had likes
+    // don't have the fields.
+    function voteCountersMatch(votePath, before, after) {
+      let oldValue = valueBefore(votePath);
+      let newValue = valueAfter(votePath);
+      return after.get('likes', 0)
+          == before.get('likes', 0) + one(newValue == 1) - one(oldValue == 1)
+        && after.get('dislikes', 0)
+          == before.get('dislikes', 0) + one(newValue == -1) - one(oldValue == -1);
+    }
+    function validVote(vote) {
+      return vote.keys().hasOnly(['value', 'updatedAt'])
+        && vote.value in [1, -1]
+        && vote.updatedAt == request.time;
+    }
+
+    // ---- Users ----
+
+    // A username and its owner's profile always change together, so nobody can hold two names.
+    match /usernames/{name} {
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && getAfter(userPath(request.auth.uid)).data.usernameLower == name;
+      allow delete: if signedIn()
+        && resource.data.uid == request.auth.uid
+        && getAfter(userPath(request.auth.uid)).data.usernameLower != name;
+    }
+
+    match /users/{uid} {
+      function isOwner() {
+        return signedIn() && request.auth.uid == uid;
+      }
+      function ownsNewUsername() {
+        let user = request.resource.data;
+        return user.username is string
+          && user.username.matches('^[a-zA-Z0-9_]{3,20}$')
+          && user.usernameLower == user.username.lower()
+          && getAfter(usernamePath(user.usernameLower)).data.uid == uid;
+      }
+      function releasedOldUsername() {
+        return resource.data.usernameLower == request.resource.data.usernameLower
+          || !existsAfter(usernamePath(resource.data.usernameLower));
+      }
+      function onlyChanges(fields) {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+      }
+      function isRename() {
+        return onlyChanges(['username', 'usernameLower'])
+          && ownsNewUsername()
+          && releasedOldUsername();
+      }
+      // Posting a comment requires this stamp, which makes it the rate limit.
+      function isCommentStamp() {
+        return onlyChanges(['lastCommentAt'])
+          && request.resource.data.lastCommentAt == request.time
+          && (!('lastCommentAt' in resource.data)
+            || request.time >= resource.data.lastCommentAt + duration.value(15, 's'));
+      }
+
+      allow get: if isOwner();
+      allow create: if isOwner()
+        && request.resource.data.keys().hasOnly(['username', 'usernameLower', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && ownsNewUsername();
+      allow update: if isOwner() && (isRename() || isCommentStamp());
+    }
+
+    // ---- Moderation ----
+
+    match /moderators/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+    }
+
+    // The ID limits everyone to one report per comment. Only moderators can see reports.
+    match /reports/{reportId} {
+      function validReport(report) {
+        return report.keys().hasOnly(['uid', 'videoId', 'commentId', 'createdAt'])
+          && report.uid == request.auth.uid
+          && report.createdAt == request.time
+          && reportId == report.videoId + '_' + report.commentId + '_' + report.uid
+          && exists(/databases/$(database)/documents/titles/$(report.videoId)/comments/$(report.commentId));
+      }
+
+      allow create, update: if hasUsername() && validReport(request.resource.data);
+      allow read, delete: if isModerator();
+    }
+
+    // ---- Titles ----
+
+    match /titles/{videoId} {
+      function titlePath() {
+        return /databases/$(database)/documents/titles/$(videoId);
+      }
+      function titleVotePath(uid) {
+        return /databases/$(database)/documents/titles/$(videoId)/votes/$(uid);
+      }
+      function commentPath(id) {
+        return /databases/$(database)/documents/titles/$(videoId)/comments/$(id);
+      }
+      function emptyTitle() {
+        return { 'likes': 0, 'dislikes': 0, 'commentCount': 0, 'lastCommentId': '' };
+      }
+      function titleBefore() {
+        return exists(titlePath()) ? get(titlePath()).data : emptyTitle();
+      }
+
+      function validTitle(title) {
+        return title.displayTitle is string && title.displayTitle.size() <= 200
+          && title.get('seasonEpisode', '') is string
+          && title.get('seasonEpisode', '').size() <= 200
+          && title.updatedAt == request.time;
+      }
+      // Changed counters must match a vote or comment. Unchanged likes need no look-up here: a
+      // vote's own rule checks the other direction.
+      function countersMatch(before, after) {
+        return ((after.get('likes', 0) == before.get('likes', 0)
+              && after.get('dislikes', 0) == before.get('dislikes', 0))
+            || voteCountersMatch(titleVotePath(request.auth.uid), before, after))
+          && commentCounterMatches(before, after);
+      }
+      // Rules can't search for "the comment in this write", so lastCommentId points at it.
+      function commentCounterMatches(before, after) {
+        let path = commentPath(after.lastCommentId);
+        return (after.commentCount == before.commentCount
+              && after.lastCommentId == before.lastCommentId)
+          || (after.commentCount == before.commentCount + 1 && !exists(path) && existsAfter(path))
+          || (after.commentCount == before.commentCount - 1 && exists(path) && !existsAfter(path));
+      }
+
+      allow read: if true;
+      // Created by whoever votes or comments first.
+      allow create: if hasUsername()
+        && videoId.matches('^[0-9]{1,20}$')
+        && request.resource.data.keys().hasAll(
+          ['displayTitle', 'likes', 'dislikes', 'commentCount', 'lastCommentId', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(
+          ['displayTitle', 'seasonEpisode', 'likes', 'dislikes', 'commentCount', 'lastCommentId',
+           'updatedAt'])
+        && validTitle(request.resource.data)
+        && request.resource.data.likes + request.resource.data.dislikes
+          + request.resource.data.commentCount > 0
+        && countersMatch(emptyTitle(), request.resource.data);
+      allow update: if hasUsername()
+        && validTitle(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+          ['displayTitle', 'seasonEpisode', 'likes', 'dislikes', 'commentCount', 'lastCommentId',
+           'updatedAt'])
+        // Never on its own: only as part of voting or commenting.
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['likes', 'dislikes', 'commentCount'])
+        // Labels can be filled in if they were missing, but not rewritten.
+        && (resource.data.displayTitle == ''
+          || !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['displayTitle', 'seasonEpisode']))
+        && countersMatch(resource.data, request.resource.data);
+
+      match /votes/{uid} {
+        function titleMatches() {
+          return voteCountersMatch(
+            titleVotePath(uid), titleBefore(), getAfter(titlePath()).data);
+        }
+
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow create, update: if hasUsername() && request.auth.uid == uid
+          && validVote(request.resource.data)
+          && titleMatches();
+        allow delete: if hasUsername() && request.auth.uid == uid && titleMatches();
+      }
+
+      match /comments/{commentId} {
+        function votePath(uid) {
+          return /databases/$(database)/documents/titles/$(videoId)/comments/$(commentId)/votes/$(uid);
+        }
+        function titleCounts(change) {
+          let after = getAfter(titlePath()).data;
+          return after.lastCommentId == commentId
+            && after.commentCount == titleBefore().commentCount + change;
+        }
+
+        allow read: if true;
+        allow create: if hasUsername()
+          && request.resource.data.keys().hasOnly(
+            ['uid', 'username', 'text', 'likes', 'dislikes', 'score', 'createdAt'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.username == get(userPath(request.auth.uid)).data.username
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 500
+          && request.resource.data.text.trim().size() >= 1
+          && request.resource.data.likes == 0
+          && request.resource.data.dislikes == 0
+          && request.resource.data.score == 0
+          && request.resource.data.createdAt == request.time
+          && getAfter(userPath(request.auth.uid)).data.lastCommentAt == request.time
+          && titleCounts(1);
+        // Votes are the only thing that can change a comment; the text is final.
+        allow update: if hasUsername()
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['likes', 'dislikes', 'score'])
+          && request.resource.data.score
+            == request.resource.data.likes - request.resource.data.dislikes
+          && voteCountersMatch(
+            votePath(request.auth.uid), resource.data, request.resource.data);
+        allow delete: if hasUsername()
+          && (resource.data.uid == request.auth.uid || isModerator())
+          && titleCounts(-1);
+
+        match /votes/{uid} {
+          function commentMatches() {
+            return voteCountersMatch(votePath(uid),
+              get(commentPath(commentId)).data, getAfter(commentPath(commentId)).data);
+          }
+
+          allow get: if signedIn() && request.auth.uid == uid;
+          allow create, update: if hasUsername() && request.auth.uid == uid
+            && validVote(request.resource.data)
+            && commentMatches();
+          allow delete: if hasUsername() && request.auth.uid == uid && commentMatches();
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,48 @@
+# Dependencies
+node_modules/
+
+# WXT build output, zips and generated types
+.output/
+.wxt/
+stats.html
+stats-*.json
+web-ext.config.ts
+*.tsbuildinfo
+
+# Environment files (keep the template)
+.env
+.env.*
+!.env.example
+
+# Keys and credentials: never commit these
+*.pem
+*.key
+*.crx
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+
+# Firebase CLI and emulators
+.firebase/
+.firebaserc
+*-debug.log
+firebase-export-*/
+emulator-data/
+
+# Logs and test output
+*.log
+coverage/
+
+# Editor and tool files
+.vscode/
+.idea/
+.claude/settings.local.json
+CLAUDE.local.md
+.github/modernize/
+
+# OS files
+.DS_Store
+Thumbs.db
+[Dd]esktop.ini
+*.swp
+*~
