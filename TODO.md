@@ -27,8 +27,8 @@ Reload the extension and refresh the Netflix tab first.
 
 ## 4. Git
 
-- [ ] Make the first commit, and check `.env` isn't in it
-- [ ] Push to a private GitHub repository as a backup
+- [x] Commit, keeping `.env` out of it
+- [x] Push to GitHub
 
 ## 5. Chrome Web Store listing
 
